@@ -1,3 +1,4 @@
+require('dotenv').config();
 const { PrismaClient } = require('@prisma/client');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
@@ -6,7 +7,6 @@ const nodemailer = require('nodemailer');
 
 const prisma = new PrismaClient();
 
-// Configuration du transporteur Mail
 const transporter = nodemailer.createTransport({
   service: 'gmail',
   auth: {
@@ -52,18 +52,22 @@ const getMe = async (req, res) => {
   } catch (error) { res.status(500).json({ message: 'Erreur serveur' }); }
 };
 
-// --- LOGIQUE DOUBLE AUTHENTIFICATION (MAIL) ---
+// --- LOGIQUE DOUBLE AUTHENTIFICATION ---
 
 const forgotPassword = async (req, res) => {
   const { email } = req.body;
   try {
     if (!email) return res.status(400).json({ message: "Email requis" });
-
     const user = await prisma.user.findUnique({ where: { email } });
     if (!user) return res.status(404).json({ message: "Utilisateur non trouvé" });
 
-    // Génération du code 2FA
     const verificationCode = crypto.randomInt(100000, 999999).toString();
+    const expiry = new Date(Date.now() + 15 * 60 * 1000);
+
+    await prisma.user.update({
+      where: { email },
+      data: { resetCode: verificationCode, resetCodeExpires: expiry }
+    });
 
     const mailOptions = {
       from: process.env.EMAIL_USER,
@@ -72,59 +76,63 @@ const forgotPassword = async (req, res) => {
       text: `Votre code de vérification est : ${verificationCode}`,
     };
 
-    try {
-      await transporter.sendMail(mailOptions);
-      console.log(`[SUCCESS] Code envoyé à ${email}`);
-    } catch (mailError) {
-      // En cas d'erreur SMTP (image_740c7a.png), on affiche le code dans le terminal pour te débloquer
-      console.error("===== ERREUR D'ENVOI MAIL =====");
-      console.error("Détail:", mailError.message);
-      console.log("CODE DE SECOURS (TERMINAL):", verificationCode);
-      console.error("===============================");
-      
-      // On peut quand même renvoyer 200 avec un message pour tes tests
-      return res.status(200).json({ message: "Le service mail est indisponible, mais le code a été généré (check terminal)." });
-    }
-
+    await transporter.sendMail(mailOptions);
     res.status(200).json({ message: "Le code a été envoyé par mail." });
   } catch (error) {
-    res.status(500).json({ message: "Erreur serveur lors de la demande de code" });
+    console.error("Détail Erreur Forgot:", error);
+    res.status(500).json({ message: "Erreur lors de l'envoi du code" });
   }
 };
 
 const verifyResetCode = async (req, res) => {
-  const { code } = req.body;
-  if (!code) return res.status(400).json({ message: "Code requis" });
-  res.status(200).json({ message: "Code validé" });
+  const { email, code } = req.body;
+  try {
+    if (!email || !code) return res.status(400).json({ message: "Email et code requis" });
+    const user = await prisma.user.findUnique({ where: { email } });
+
+    if (!user || user.resetCode !== code || new Date() > user.resetCodeExpires) {
+      return res.status(400).json({ message: "Code invalide ou expiré" });
+    }
+    res.status(200).json({ message: "Code validé" });
+  } catch (error) { res.status(500).json({ message: "Erreur serveur" }); }
 };
 
 const resetPassword = async (req, res) => {
-  // Correction image_740c5c.png : on accepte plusieurs noms de champs possibles
-  const { email, password, newPassword } = req.body; 
+  const { email, code, password, newPassword } = req.body;
   const finalPassword = password || newPassword;
 
   try {
-    if (!email || !finalPassword) {
-      return res.status(400).json({ message: "Données manquantes : email ou mot de passe" });
+    // Vérification des champs obligatoires pour éviter le crash
+    if (!email || !code || !finalPassword) {
+      return res.status(400).json({ message: "Données manquantes (email, code ou mdp)" });
     }
 
     const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) return res.status(404).json({ message: "Utilisateur non trouvé" });
+
+    // Vérification de sécurité avec le code stocké en BDD
+    if (!user || user.resetCode !== code) {
+      return res.status(401).json({ message: "Code de vérification incorrect" });
+    }
+
+    if (new Date() > user.resetCodeExpires) {
+      return res.status(401).json({ message: "Le code a expiré, veuillez en redemander un" });
+    }
 
     const salt = await bcrypt.genSalt(10);
     const hashedPassword = await bcrypt.hash(finalPassword, salt);
 
-    // Mise à jour : On force le maintien du rôle actuel (Expert reste Expert)
     await prisma.user.update({
       where: { email },
-      data: { 
+      data: {
         password: hashedPassword,
-        role: user.role 
+        resetCode: null, // On efface le code pour qu'il ne serve qu'une fois
+        resetCodeExpires: null
       }
     });
 
     res.status(200).json({ message: "Mot de passe mis à jour avec succès !" });
   } catch (error) {
+    console.error("Détail Erreur Reset:", error); // Pour voir pourquoi ça tombe dans le catch
     res.status(500).json({ message: "Erreur lors de la réinitialisation" });
   }
 };

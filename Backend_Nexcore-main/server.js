@@ -1,3 +1,5 @@
+require('dotenv').config(); // DOIT être la toute première ligne
+const express = require('express');
 const http = require('http');
 const dotenv = require('dotenv');
 const { Server } = require('socket.io');
